@@ -238,31 +238,44 @@ export function analyzePythonServerFallback(
 
     const headerNeedsColon = /^(if|elif|else|for|while|def|class|try|except|finally|with)\b/.test(trimmed);
     if (headerNeedsColon && !trimmed.endsWith(':')) {
-      return buildCompilerPipelineResult({
-        executionId,
-        language: 'python',
-        sourceCode,
-        compilerVersion: 'Python Static Parser (Serverless Fallback)',
-        tokens: lex.tokens,
-        ast: null,
-        symbols,
-        ir: [],
-        optimizations: [],
-        targetCode: [],
-        failedStage: 'syntax_analysis',
-        diagnostics: [
-          {
-            category: 'syntax_error',
-            stage: 'syntax_analysis',
-            message: "expected ':'",
-            beginnerExplanation: "Python compound headers (if, else, elif, for, while, def, class) must end with a colon ':'.",
-            span,
-            rawDiagnostic: `SyntaxError: expected ':' (line ${ln})`,
+      const codeWithoutComment = trimmed.split('#')[0].trim();
+      if (!codeWithoutComment.endsWith(':')) {
+        const failCol = raw.length + 1;
+        return buildCompilerPipelineResult({
+          executionId,
+          language: 'python',
+          sourceCode,
+          compilerVersion: 'Python Static Parser (Serverless Fallback)',
+          tokens: lex.tokens,
+          ast: null,
+          symbols,
+          ir: [],
+          optimizations: [],
+          targetCode: [],
+          failedStage: 'syntax_analysis',
+          diagnostics: [
+            {
+              category: 'syntax_error',
+              stage: 'syntax_analysis',
+              message: "Fail: expected ':' at end of statement",
+              beginnerExplanation:
+                `Line ${ln} ("${codeWithoutComment}") starts a Python block header, so it must end with a colon ':'. Add ':' at the end: ${codeWithoutComment}:`,
+              span: {
+                startLine: ln,
+                startCol: span.startCol,
+                endLine: ln,
+                endCol: failCol,
+              },
+              rawDiagnostic: `SyntaxError: expected ':' (line ${ln}, col ${failCol})`,
+            },
+          ],
+          durationsMs: { lexical_analysis: tLex },
+          stageProvenance: {
+            lexical_analysis: 'parser-analyzer',
+            syntax_analysis: 'parser-analyzer',
           },
-        ],
-        durationsMs: { lexical_analysis: tLex },
-        stageProvenance: { lexical_analysis: 'parser-analyzer', syntax_analysis: 'parser-analyzer' },
-      });
+        });
+      }
     }
 
     const defM = trimmed.match(/^def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)\s*:/);

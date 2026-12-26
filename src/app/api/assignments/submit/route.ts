@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { computeAssignmentLock } from '@/lib/assignments/assignment-lock';
 import { getAdminDb, getAuthenticatedUser } from '@/lib/firebase/admin';
 import { withIdempotency } from '@/lib/resilience/idempotency';
 import { verifySameOrigin } from '@/lib/security/request-guard';
@@ -43,9 +44,32 @@ export async function POST(request: Request) {
   }
 
   const assign = assignSnap.data()!;
+  const nowMs = Date.now();
+  const lock = computeAssignmentLock(
+    {
+      assigned_at: typeof assign.assigned_at === 'string' ? assign.assigned_at : null,
+      created_at: typeof assign.created_at === 'string' ? assign.created_at : null,
+      expires_at: typeof assign.expires_at === 'string' ? assign.expires_at : null,
+    },
+    nowMs
+  );
+
+  if (lock.isLocked) {
+    return NextResponse.json(
+      {
+        error:
+          'Assignment locked / expired: the 24-hour submission window from when this assignment was issued has ended.',
+        locked: true,
+        assignedAt: lock.assignedAtIso,
+        expiresAt: lock.expiresAtIso,
+      },
+      { status: 403 }
+    );
+  }
+
   const profileSnap = await db.collection('profiles').doc(user.uid).get();
   const profile = profileSnap.exists ? profileSnap.data()! : {};
-  const now = new Date().toISOString();
+  const now = new Date(nowMs).toISOString();
 
   const subDocId = `${parsed.data.assignmentId}__${user.uid}`;
   const submissionData = {

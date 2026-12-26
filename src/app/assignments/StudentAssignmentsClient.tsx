@@ -7,13 +7,16 @@ import {
   ClipboardCheck,
   Clock,
   Loader2,
+  Lock,
   Play,
   Send,
+  ShieldAlert,
   Square,
 } from 'lucide-react';
 import { CodeEditor } from '@/components/shared/coding/CodeEditor';
 import { CodeSensePanel } from '@/components/shared/coding/CodeSensePanel';
 import { SpecularButton } from '@/components/shared/ui/SpecularButton';
+import { computeAssignmentLock } from '@/lib/assignments/assignment-lock';
 import type { CodeSenseReport } from '@/lib/execution/codesense';
 import { executeStudentCode } from '@/lib/execution/runner';
 import { getClientAuthHeaders } from '@/lib/firebase/client-headers';
@@ -22,9 +25,11 @@ import type { AdminAssignment, AssignmentSubmissionRecord } from '@/types/databa
 export function StudentAssignmentsClient({
   assignments,
   initialSubmissions,
+  serverNowIso,
 }: {
   assignments: AdminAssignment[];
   initialSubmissions: Record<string, AssignmentSubmissionRecord>;
+  serverNowIso?: string;
 }) {
   const [selectedId, setSelectedId] = useState<string>(assignments[0]?.id ?? '');
   const [submissions, setSubmissions] = useState<Record<string, AssignmentSubmissionRecord>>(
@@ -39,6 +44,29 @@ export function StudentAssignmentsClient({
     }
     return map;
   });
+
+  // Anchor countdown clock to authoritative server time so changing local clock cannot bypass UI lock.
+  const clockOffsetRef = useRef<number>(
+    serverNowIso && Number.isFinite(Date.parse(serverNowIso))
+      ? Date.parse(serverNowIso) - Date.now()
+      : 0
+  );
+  const [authoritativeNowMs, setAuthoritativeNowMs] = useState<number>(() =>
+    Date.now() + clockOffsetRef.current
+  );
+  const [integrityNotice, setIntegrityNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setAuthoritativeNowMs(Date.now() + clockOffsetRef.current);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const blockClipboardAction = (label: string) => (e: React.SyntheticEvent) => {
+    e.preventDefault();
+    setIntegrityNotice(`${label} is disabled inside Assignments to preserve academic integrity.`);
+  };
 
   const [running, setRunning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -76,6 +104,14 @@ export function StudentAssignmentsClient({
 
   const currentCode = codeByAssign[selected.id] ?? selected.starter_code ?? '';
   const existingSub = submissions[selected.id];
+  const selectedLock = computeAssignmentLock(
+    {
+      assigned_at: (selected as unknown as { assigned_at?: string | null }).assigned_at ?? null,
+      created_at: selected.created_at,
+      expires_at: (selected as unknown as { expires_at?: string | null }).expires_at ?? null,
+    },
+    authoritativeNowMs
+  );
 
   const handleRun = async () => {
     runAbortRef.current?.abort();
@@ -107,6 +143,13 @@ export function StudentAssignmentsClient({
   };
 
   const handleSubmit = async () => {
+    if (selectedLock.isLocked) {
+      setBanner({
+        ok: false,
+        text: 'Assignment locked / expired: the 24-hour submission window has ended.',
+      });
+      return;
+    }
     setSubmitting(true);
     setBanner(null);
     try {
@@ -165,6 +208,14 @@ export function StudentAssignmentsClient({
           {assignments.map((a) => {
             const sub = submissions[a.id];
             const active = a.id === selected.id;
+            const lock = computeAssignmentLock(
+              {
+                assigned_at: (a as unknown as { assigned_at?: string | null }).assigned_at ?? null,
+                created_at: a.created_at,
+                expires_at: (a as unknown as { expires_at?: string | null }).expires_at ?? null,
+              },
+              authoritativeNowMs
+            );
             return (
               <button
                 key={a.id}
@@ -173,6 +224,7 @@ export function StudentAssignmentsClient({
                   setSelectedId(a.id);
                   setOutput(null);
                   setBanner(null);
+                  setIntegrityNotice(null);
                 }}
                 className={`template-card w-full p-4 text-left transition ${
                   active
@@ -197,9 +249,13 @@ export function StudentAssignmentsClient({
                         ? `Graded: ${sub.score ?? 0}/${a.max_score}`
                         : 'Submitted'}
                     </span>
+                  ) : lock.isLocked ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                      <Lock className="h-3 w-3" /> Locked / Expired
+                    </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-text-muted">
-                      <Clock className="h-3 w-3" /> Pending
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                      <Clock className="h-3 w-3" /> {lock.remainingLabel}
                     </span>
                   )}
                 </div>
@@ -208,19 +264,36 @@ export function StudentAssignmentsClient({
                 </p>
                 <div className="mt-2 flex items-center justify-between text-xs text-text-muted">
                   <span>+{a.xp_reward} XP</span>
-                  {a.due_date && (
-                    <span className="inline-flex items-center gap-1">
-                      <Calendar className="h-3 w-3" />
-                      {new Date(a.due_date).toLocaleDateString()}
-                    </span>
-                  )}
+                  <span className="inline-flex items-center gap-1">
+                    {lock.isLocked ? (
+                      <>
+                        <Lock className="h-3 w-3 text-rose-600" />
+                        <span className="text-rose-600">24h window closed</span>
+                      </>
+                    ) : a.due_date ? (
+                      <>
+                        <Calendar className="h-3 w-3" />
+                        {new Date(a.due_date).toLocaleDateString()}
+                      </>
+                    ) : (
+                      <span>{lock.remainingLabel}</span>
+                    )}
+                  </span>
                 </div>
               </button>
             );
           })}
         </div>
 
-        <div className="template-card space-y-4 p-5 sm:p-6 lg:col-span-8">
+        <div
+          className="template-card space-y-4 p-5 sm:p-6 lg:col-span-8 select-none"
+          onCopy={blockClipboardAction('Copying')}
+          onCut={blockClipboardAction('Cutting')}
+          onPaste={blockClipboardAction('Pasting')}
+          onContextMenu={blockClipboardAction('Right-click menu')}
+          onDragStart={blockClipboardAction('Dragging')}
+          onDrop={blockClipboardAction('Dropping')}
+        >
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle pb-4">
             <div>
               <div className="flex items-center gap-2">
@@ -229,14 +302,56 @@ export function StudentAssignmentsClient({
                   {selected.title}
                 </h2>
               </div>
-              <p className="mt-1.5 text-sm leading-relaxed text-text-secondary">
+              <p className="mt-1.5 text-sm leading-relaxed text-text-secondary select-none">
                 {selected.description}
               </p>
             </div>
-            <span className="rounded-full bg-[#EAF4DF] px-3 py-1 font-mono text-xs font-semibold text-[#4C7A2B]">
-              Max {selected.max_score} pts • +{selected.xp_reward} XP
-            </span>
+            <div className="flex flex-col items-end gap-1.5">
+              <span className="rounded-full bg-[#EAF4DF] px-3 py-1 font-mono text-xs font-semibold text-[#4C7A2B]">
+                Max {selected.max_score} pts • +{selected.xp_reward} XP
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  selectedLock.isLocked
+                    ? 'bg-rose-100 text-rose-700'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {selectedLock.isLocked ? (
+                  <>
+                    <Lock className="h-3 w-3" /> Locked / Expired (24h limit)
+                  </>
+                ) : (
+                  <>
+                    <Clock className="h-3 w-3" /> {selectedLock.remainingLabel}
+                  </>
+                )}
+              </span>
+            </div>
           </div>
+
+          {integrityNotice && (
+            <div
+              role="status"
+              className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"
+            >
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+              <span>{integrityNotice}</span>
+            </div>
+          )}
+
+          {selectedLock.isLocked && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
+            >
+              <Lock className="h-4 w-4 shrink-0 text-rose-600" />
+              <span>
+                This assignment locked automatically 24 hours after it was issued. Late or
+                day-after-day submissions are blocked on both the interface and server.
+              </span>
+            </div>
+          )}
 
           {existingSub?.status === 'reviewed' && (
             <div className="rounded-xl border border-[#DCE6C8] bg-[#F5F9EB] p-4 text-sm text-[#2C3A1D] dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
@@ -247,13 +362,28 @@ export function StudentAssignmentsClient({
             </div>
           )}
 
-          <div className="overflow-hidden rounded-xl border border-border-subtle">
+          <div
+            className={`relative overflow-hidden rounded-xl border border-border-subtle ${
+              selectedLock.isLocked ? 'opacity-70' : ''
+            }`}
+          >
+            {selectedLock.isLocked && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-auto absolute inset-0 z-10 flex items-center justify-center bg-slate-950/20 backdrop-blur-[1px]"
+              >
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow">
+                  <Lock className="h-3.5 w-3.5" /> Read-only · 24h Window Expired
+                </span>
+              </div>
+            )}
             <CodeEditor
               language={selected.language}
               value={currentCode}
-              onChange={(val) =>
-                setCodeByAssign((prev) => ({ ...prev, [selected.id]: val }))
-              }
+              onChange={(val) => {
+                if (selectedLock.isLocked) return;
+                setCodeByAssign((prev) => ({ ...prev, [selected.id]: val }));
+              }}
               height="300px"
             />
           </div>
@@ -283,11 +413,21 @@ export function StudentAssignmentsClient({
                 variant="blue"
                 size="custom"
                 onClick={handleSubmit}
-                disabled={submitting}
-                className="px-5 py-2 text-xs font-semibold"
+                disabled={submitting || selectedLock.isLocked}
+                className="px-5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                {existingSub ? 'Resubmit Assignment' : 'Submit Assignment'}
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : selectedLock.isLocked ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {selectedLock.isLocked
+                  ? 'Locked / Expired'
+                  : existingSub
+                    ? 'Resubmit Assignment'
+                    : 'Submit Assignment'}
               </SpecularButton>
             </div>
           </div>

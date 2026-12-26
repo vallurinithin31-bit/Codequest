@@ -10,7 +10,90 @@ import { remoteExecutionSchema } from '@/lib/validation/schemas';
 export const maxDuration = 20;
 
 const ONLINECOMPILER_DEFAULT_ENDPOINT = 'https://api.onlinecompiler.io/api/run-code-sync/';
+const DEFAULT_LOCAL_COMPILER_URL = 'http://127.0.0.1:5000';
 const MAX_OUTPUT_CHARS = 100_000;
+
+async function tryLocalCompiler12(params: {
+  language: string;
+  sourceCode: string;
+  stdin: string;
+}): Promise<{ success: boolean; stdout: string; stderr: string; durationMs: number } | null> {
+  const baseUrl = (
+    process.env.LOCAL_COMPILER_URL?.trim() || DEFAULT_LOCAL_COMPILER_URL
+  ).replace(/\/+$/, '');
+
+  // Fast health check so fallback to OnlineCompiler.io is instant when Docker is stopped.
+  try {
+    const health = await fetch(`${baseUrl}/health`, {
+      signal: AbortSignal.timeout(900),
+      cache: 'no-store',
+    });
+    if (!health.ok) return null;
+  } catch {
+    return null;
+  }
+
+  const started = Date.now();
+  try {
+    const enqueueRes = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(4_000),
+      body: JSON.stringify({
+        language: params.language,
+        code: params.sourceCode,
+        stdin: params.stdin,
+      }),
+    });
+    if (!enqueueRes.ok) return null;
+    const enqueueData = await enqueueRes.json().catch(() => ({}));
+    const jobId = enqueueData?.jobId as string | undefined;
+    if (!jobId) return null;
+
+    const setCookie = enqueueRes.headers.get('set-cookie');
+    const cookieMatch = setCookie?.match(/rce_sid=[^;]+/);
+    const statusHeaders: Record<string, string> = cookieMatch ? { Cookie: cookieMatch[0] } : {};
+
+    while (Date.now() - started < 20_000) {
+      await new Promise((r) => setTimeout(r, 150));
+      const statusRes = await fetch(`${baseUrl}/api/status/${jobId}`, {
+        headers: statusHeaders,
+        signal: AbortSignal.timeout(4_000),
+        cache: 'no-store',
+      });
+      if (!statusRes.ok) return null;
+      const statusData = await statusRes.json().catch(() => ({}));
+      if (statusData?.status === 'completed') {
+        const result = statusData.result ?? {};
+        const rawStdout = typeof result.stdout === 'string' ? result.stdout : '';
+        const rawStderr = typeof result.stderr === 'string' ? result.stderr : '';
+        const exitCode = typeof result.exitCode === 'number' ? result.exitCode : rawStderr ? 1 : 0;
+        return {
+          success: exitCode === 0,
+          stdout: rawStdout.slice(0, MAX_OUTPUT_CHARS),
+          stderr: rawStderr.slice(0, MAX_OUTPUT_CHARS),
+          durationMs: Number(result.executionTimeMs ?? Date.now() - started),
+        };
+      }
+      if (statusData?.status === 'failed') {
+        return {
+          success: false,
+          stdout: '',
+          stderr: String(statusData.error || 'Execution failed inside Compiler12 sandbox.'),
+          durationMs: Date.now() - started,
+        };
+      }
+    }
+    return {
+      success: false,
+      stdout: '',
+      stderr: 'Execution timed out after 20s inside Compiler12 sandbox.',
+      durationMs: 20_000,
+    };
+  } catch {
+    return null;
+  }
+}
 
 const ONLINECOMPILER_LANGUAGE_MAP = {
   python: 'python-3.14',
@@ -63,6 +146,17 @@ export async function POST(request: Request) {
   }
 
   const { language, sourceCode, stdin } = parsed.data;
+
+  // Prefer the local Compiler12 Docker sandbox when running;
+  // otherwise fall back seamlessly to OnlineCompiler.io.
+  const localResult = await tryLocalCompiler12({ language, sourceCode, stdin });
+  if (localResult) {
+    return NextResponse.json({
+      ...localResult,
+      runner: 'docker-sandbox',
+    });
+  }
+
   const endpoint =
     process.env.ONLINECOMPILER_API_URL?.trim() || ONLINECOMPILER_DEFAULT_ENDPOINT;
   const apiKey = process.env.ONLINECOMPILER_API_KEY?.trim() || '';

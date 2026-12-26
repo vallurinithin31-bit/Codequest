@@ -35,6 +35,7 @@ export default async function AssignmentsPage() {
       <StudentAssignmentsClient
         assignments={assignments}
         initialSubmissions={initialSubmissions}
+        serverNowIso={new Date().toISOString()}
       />
     </AcademyPageFrame>
   );

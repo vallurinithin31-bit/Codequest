@@ -117,8 +117,11 @@ export async function POST(request: Request) {
   }
 
   const now = new Date().toISOString();
+  const expiresAt = new Date(Date.parse(now) + 24 * 60 * 60 * 1000).toISOString();
   const added = await db.collection('assignments').add({
     ...parsed.data,
+    assigned_at: now,
+    expires_at: expiresAt,
     created_by: admin.uid,
     created_at: now,
     updated_at: now,

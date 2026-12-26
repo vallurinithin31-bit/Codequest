@@ -11,6 +11,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { traceStudentCode } from '@/lib/execution/tracer';
+import { analyzeDiagnosticWithCodeSense } from '@/lib/execution/codesense';
 import {
   buildFlowchartGraph,
   buildTraceWalkSteps,
@@ -239,6 +240,7 @@ export function FlowchartVisualizerPane({
   const [playing, setPlaying] = useState<boolean>(false);
   const [zoom, setZoom] = useState<number>(100);
   const [tracedWalkSteps, setTracedWalkSteps] = useState<FlowWalkStep[] | null>(null);
+  const [traceFailure, setTraceFailure] = useState<string | null>(null);
   const [needsTraceInputPrompt, setNeedsTraceInputPrompt] = useState<string | null>(null);
   const [traceInputDraft, setTraceInputDraft] = useState<string>('');
   const localStdinRef = useRef<string[]>(stdinLines);
@@ -248,6 +250,7 @@ export function FlowchartVisualizerPane({
   const runFlowTrace = useCallback(
     async (linesToUse: string[]) => {
       localStdinRef.current = linesToUse;
+      setTraceFailure(null);
       if (
         !code.trim() ||
         (language !== 'python' && language !== 'c' && language !== 'javascript')
@@ -271,6 +274,9 @@ export function FlowchartVisualizerPane({
       }
 
       setNeedsTraceInputPrompt(null);
+      if (!res.ok && res.stderr) {
+        setTraceFailure(res.stderr);
+      }
       if (res.steps.length > 0) {
         setTracedWalkSteps(
           buildTraceWalkSteps(
@@ -285,6 +291,24 @@ export function FlowchartVisualizerPane({
     },
     [code, language, graph]
   );
+
+  const activeErrorText =
+    (execResult && !execResult.success && execResult.stderr ? execResult.stderr : null) ||
+    traceFailure;
+  const isFailState = Boolean(activeErrorText);
+  const failCodeSense = useMemo(() => {
+    if (!activeErrorText) return null;
+    try {
+      return analyzeDiagnosticWithCodeSense({
+        language,
+        sourceCode: code,
+        rawStderr: activeErrorText,
+      });
+    } catch {
+      return null;
+    }
+  }, [activeErrorText, language, code]);
+  const primaryFail = failCodeSense?.errors[0] ?? null;
 
   // Automatically compute the real runtime execution path whenever code, language, or terminal inputs change
   useEffect(() => {
@@ -364,9 +388,13 @@ export function FlowchartVisualizerPane({
               {safeIndex + 1}/{steps.length}
             </span>
           )}
-          {execResult && !execResult.success && execResult.stderr && (
-            <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
-              Runtime Error
+          {isFailState && (
+            <span
+              role="status"
+              data-testid="flowchart-fail-badge"
+              className="rounded border border-rose-500/50 bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide text-rose-200"
+            >
+              Fail
             </span>
           )}
         </div>
@@ -456,6 +484,36 @@ export function FlowchartVisualizerPane({
           </div>
         </div>
       </div>
+
+      {/* Explicit Fail State Banner (CodeSense-guided, never silent pass) */}
+      {isFailState && activeErrorText && (
+        <div
+          role="alert"
+          data-testid="flowchart-fail-banner"
+          className="shrink-0 border-b border-rose-500/40 bg-rose-950/60 px-3.5 py-2 text-xs text-rose-100"
+        >
+          <div className="flex items-center justify-between gap-2 font-semibold text-rose-200">
+            <span>
+              Fail State:{' '}
+              {primaryFail?.title || 'Invalid input or execution error'}
+            </span>
+            {primaryFail?.location?.line && (
+              <span className="rounded bg-rose-500/30 px-1.5 py-0.5 font-mono text-[10px]">
+                Line {primaryFail.location.line}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-[11px] leading-snug text-rose-100/90">
+            {primaryFail?.levels?.beginner?.whatHappened ||
+              activeErrorText.split(/\r?\n/)[0]}
+          </p>
+          {primaryFail?.levels?.beginner?.howToFix && (
+            <p className="mt-0.5 text-[10px] text-rose-200/80">
+              Fix: {primaryFail.levels.beginner.howToFix}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Prompt for input inside Flowchart if the program needs stdin and hasn't been run with it yet */}
       {needsTraceInputPrompt && (

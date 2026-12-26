@@ -21,6 +21,30 @@ export interface StudentDashboardData {
     totalLessons: number;
     nextLessonSlug: string;
     nextLessonTitle: string;
+    status: 'enrolled' | 'in_progress' | 'completed';
+    timeSpentMinutes: number;
+  }[];
+  pendingAssignments: {
+    id: string;
+    title: string;
+    description: string;
+    language: string;
+    dueDate: string | null;
+    xpReward: number;
+    maxScore: number;
+  }[];
+  assignmentScores: {
+    id: string;
+    title: string;
+    language: string;
+    status: string;
+    score: number | null;
+    maxScore: number;
+  }[];
+  dailyScores: {
+    date: string;
+    label: string;
+    xp: number;
   }[];
   recommendedNextLesson: {
     courseSlug: string;
@@ -70,6 +94,8 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
     attemptsSnap,
     certsSnap,
     exploredSnap,
+    assignmentsSnap,
+    assignmentSubsSnap,
     publishedCourses,
   ] = await Promise.all([
     safe(db.collection('profiles').doc(user.uid).get()),
@@ -97,6 +123,8 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
     ),
     safe(db.collection('certificates').where('user_id', '==', user.uid).get()),
     safe(db.collection('saved_code').doc(`explored_course_${user.uid}`).get()),
+    safe(db.collection('assignments').where('published', '==', true).get()),
+    safe(db.collection('assignment_submissions').where('user_id', '==', user.uid).get()),
     getPublishedCoursesLive(),
   ]);
 
@@ -149,13 +177,14 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
       completedMap.has(`${course.slug}:${l.slug}`)
     ).length;
 
-    if (
-      (startedCourseSlugs.has(course.slug) || completedInCourse > 0) &&
-      completedInCourse < course.lessons.length
-    ) {
+    if (startedCourseSlugs.has(course.slug) || completedInCourse > 0) {
       const nextLesson =
         course.lessons.find((l) => !completedMap.has(`${course.slug}:${l.slug}`)) ??
         course.lessons[0];
+      const courseSeconds = progressRows
+        .filter((r) => r.course_slug === course.slug)
+        .reduce((sum, r) => sum + (Number(r.time_spent_seconds ?? 0)), 0);
+      const isCompleted = course.lessons.length > 0 && completedInCourse >= course.lessons.length;
       coursesInProgress.push({
         slug: course.slug,
         title: course.title,
@@ -163,6 +192,8 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
         totalLessons: course.lessons.length,
         nextLessonSlug: nextLesson.slug,
         nextLessonTitle: nextLesson.title,
+        status: isCompleted ? 'completed' : 'in_progress',
+        timeSpentMinutes: Math.max(0, Math.round(courseSeconds / 60)),
       });
     }
   }
@@ -241,6 +272,70 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
 
   const skillsObj = skillsSnap && skillsSnap.exists ? (skillsSnap.data()?.topics ?? []) : [];
 
+  // Build authoritative assignment lists for the restored My Learning dashboard
+  const subByAssignId = new Map<string, Record<string, unknown>>();
+  for (const d of assignmentSubsSnap?.docs ?? []) {
+    const row = d.data() as Record<string, unknown>;
+    if (typeof row.assignment_id === 'string') {
+      subByAssignId.set(row.assignment_id, row);
+    }
+  }
+
+  const publishedAssignDocs: Array<Record<string, unknown> & { id: string }> = (
+    assignmentsSnap?.docs ?? []
+  ).map((d) => ({
+    id: d.id,
+    ...(d.data() as Record<string, unknown>),
+  }));
+
+  const pendingAssignments: StudentDashboardData['pendingAssignments'] = publishedAssignDocs
+    .filter((a) => !subByAssignId.has(a.id))
+    .map((a) => ({
+      id: a.id,
+      title: String(a.title ?? 'Assignment'),
+      description: String(a.description ?? ''),
+      language: String(a.language ?? 'python'),
+      dueDate: typeof a.due_date === 'string' ? a.due_date : null,
+      xpReward: Number(a.xp_reward ?? 0),
+      maxScore: Number(a.max_score ?? 100),
+    }));
+
+  const assignmentScores: StudentDashboardData['assignmentScores'] = publishedAssignDocs.map(
+    (a) => {
+      const sub = subByAssignId.get(a.id);
+      return {
+        id: a.id,
+        title: String(a.title ?? 'Assignment'),
+        language: String(a.language ?? 'python'),
+        status: String(sub?.status ?? 'pending'),
+        score: typeof sub?.score === 'number' ? sub.score : null,
+        maxScore: Number(a.max_score ?? 100),
+      };
+    }
+  );
+
+  // Build real 7-day daily XP tracker
+  const xpByDay = new Map<string, number>();
+  for (const d of xpSnap?.docs ?? []) {
+    const row = d.data() as Record<string, unknown>;
+    const createdAt = typeof row.created_at === 'string' ? row.created_at : '';
+    const dayKey = createdAt.slice(0, 10);
+    if (dayKey) {
+      xpByDay.set(dayKey, (xpByDay.get(dayKey) ?? 0) + Number(row.amount ?? 0));
+    }
+  }
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const dailyScores: StudentDashboardData['dailyScores'] = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const dt = new Date(Date.now() - offset * 24 * 60 * 60 * 1000);
+    const isoDate = dt.toISOString().slice(0, 10);
+    dailyScores.push({
+      date: isoDate,
+      label: offset === 0 ? 'Today' : dayNames[dt.getUTCDay()],
+      xp: xpByDay.get(isoDate) ?? 0,
+    });
+  }
+
   return {
     profile,
     totalXp,
@@ -252,6 +347,9 @@ export const loadStudentDashboardData = cache(async (): Promise<StudentDashboard
     overallProgressPercent,
     estimatedMinutesLearned,
     coursesInProgress,
+    pendingAssignments,
+    assignmentScores,
+    dailyScores,
     recommendedNextLesson,
     skills: skillsObj,
     recentAchievements: badgesSnap
